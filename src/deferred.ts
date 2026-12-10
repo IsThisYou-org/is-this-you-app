@@ -2,8 +2,9 @@
  * Authorisation is intentionally not part of this MVP. The pieces below stay
  * available so a later change can finish them without reshaping zones or keys.
  *
- * - Keystore purposes other than `ksk` and `zsk` are accepted (`site`, `agent`,
- *   `log`, `recovery`) and are not used by the screens.
+ * - Keystore purposes other than `ksk` and `zsk` are accepted (`temporary`, `site`,
+ *   `agent`, `log`, `recovery`) and are not used by the screens. A temporary key
+ *   is created, used once with a biometric, and deleted by the keystore helper.
  * - `attest()` is implemented on the keystore and is not called by zone publish.
  * - The signer takes ordinary TXT and URI records, so a later `_auth.<hash>` TXT
  *   can sit beside wallet TXT.

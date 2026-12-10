@@ -1,9 +1,22 @@
-import { compareBytes, concatBytes, decodeBase64, encodeHex, utf8Encode } from './bytes';
-import { verifyP256, verifyRsaSha256, parseRsaDnskey } from './crypto';
+import {
+  compareBytes,
+  concatBytes,
+  decodeBase64,
+  encodeHex,
+  utf8Encode,
+} from './bytes';
+import { verifyEcdsa, verifyRsaSha256, parseRsaDnskey } from './crypto';
 import { encodeName } from './name';
 import { canonicalRr } from './rrsig';
 import { dsWire } from './ds';
-import { nsec3Wire, nsecWire, parseNsec, parseNsec3, parseNsec3Param, nsec3ParamWire } from './nsec';
+import {
+  nsec3Wire,
+  nsecWire,
+  parseNsec,
+  parseNsec3,
+  parseNsec3Param,
+  nsec3ParamWire,
+} from './nsec';
 import { txtWireFromPresentation } from './presentation';
 import { TYPE_CODE } from './types';
 import { Writer } from './writer';
@@ -62,7 +75,11 @@ export function decodeWireName(buf: Uint8Array, offset: number): WireName {
     texts.push(text);
   }
   w.u8(0);
-  return { wire: w.concat(), text: texts.length ? texts.join('.') : '.', end: i };
+  return {
+    wire: w.concat(),
+    text: texts.length ? texts.join('.') : '.',
+    end: i,
+  };
 }
 
 /** Presentation name, including `\DDD` escapes, to canonical wire. */
@@ -243,7 +260,10 @@ export function verifySignature(
   }
   const pubkey = dnskeyRdata.subarray(4);
   if (algorithm === 13) {
-    return pubkey.length === 64 && verifyP256(message, signature, pubkey);
+    return verifyEcdsa(message, signature, pubkey, 'ES256');
+  }
+  if (algorithm === 14) {
+    return verifyEcdsa(message, signature, pubkey, 'ES384');
   }
   if (algorithm === 8) {
     try {
@@ -342,13 +362,12 @@ export function presentationToRdata(type: number, data: string): Uint8Array {
     w.bytes(bytes);
     return w.concat();
   }
-  throw new Error(`No presentation parser for type ${type} (${encodeHex(new Uint8Array())})`);
+  throw new Error(
+    `No presentation parser for type ${type} (${encodeHex(new Uint8Array())})`,
+  );
 }
 
-function prefixRoot(
-  p: string[],
-  _signature: Uint8Array,
-): Uint8Array {
+function prefixRoot(p: string[], _signature: Uint8Array): Uint8Array {
   const { typeCode } = requireTypes();
   const { parseDnsTime } = requirePresentation();
   const w = new Writer();

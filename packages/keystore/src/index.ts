@@ -1,4 +1,5 @@
 export { SoftwareKeystore, publicRaw } from './software';
+export { signWithTemporaryKey } from './temporary';
 export type {
   Attestation,
   GenerateKeyRequest,
@@ -7,4 +8,5 @@ export type {
   KeyPurpose,
   KeyRecord,
   Keystore,
+  SignatureAlgorithm,
 } from './types';

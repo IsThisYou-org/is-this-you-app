@@ -42,6 +42,8 @@ export {
 export type { EditableUri, ParsedWallet, UriRecord, WalletFields } from './records';
 
 export { nextSoaSerial } from './serial';
+export { dnssecAlgorithm } from './crypto';
+export type { SignatureAlgorithm } from './crypto';
 export { signZone, saltFromHex } from './sign';
 export type { SignedZone, SigningKey, ZoneMaterial } from './sign';
 export { verifySignedZone } from './selfCheck';
