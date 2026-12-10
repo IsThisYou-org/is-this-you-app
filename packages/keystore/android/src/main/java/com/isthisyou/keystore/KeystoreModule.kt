@@ -31,8 +31,8 @@ import org.json.JSONObject
  * preferred. If the device has none (the development Moto G8 Plus on Android 10
  * does not), the key is generated in the TEE and the tier is recorded on the key.
  *
- * Zone keys (KSK and ZSK) are not biometric. A temporary key requires a
- * biometric on every sign, which shows BiometricPrompt.
+ * Zone keys (KSK and ZSK) are not biometric. Temporary keys are created and
+ * deleted with no user prompt. Signing one shows BiometricPrompt.
  */
 class KeystoreModule(private val context: ReactApplicationContext) :
     ReactContextBaseJavaModule(context) {

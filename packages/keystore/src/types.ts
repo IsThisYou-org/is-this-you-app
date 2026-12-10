@@ -5,7 +5,8 @@ export type SignatureAlgorithm = 'ES256' | 'ES384';
 
 /**
  * ksk and zsk are zone keys and are not biometric.
- * temporary is one hardware key per signature: it requires a biometric on every sign.
+ * temporary is one hardware key in a pool. It is created and deleted with no
+ * prompt, and every sign requires a biometric.
  * site, agent, log, and recovery are accepted and unused by the screens.
  */
 export type KeyPurpose =

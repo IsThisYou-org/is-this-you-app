@@ -1,7 +1,8 @@
 import {
   SoftwareKeystore,
+  TemporaryKeyPool,
   publicRaw,
-  signWithTemporaryKey,
+  publishPoolKeys,
 } from '../src/index';
 
 test('key generation defaults to ES256 and can create ES384', async () => {
@@ -43,36 +44,104 @@ test('zone keys reject a biometric requirement', async () => {
   ).rejects.toThrow(/not biometric/);
 });
 
-test('a temporary key is biometric on every use and is deleted after signing', async () => {
+test('pool keys are created without a biometric and sign only after publication', async () => {
   const store = new SoftwareKeystore();
-  const kept = await store.generateKey({
-    alias: 'kept',
-    purpose: 'temporary',
-    requireBiometric: true,
-  });
-  expect(kept.algorithm).toBe('ES256');
-  const before = store.biometricPromptCount();
-  await store.sign('kept', Uint8Array.from([1]));
-  await store.sign('kept', Uint8Array.from([2]));
-  expect(store.biometricPromptCount()).toBe(before + 2);
-  await expect(store.signMany('kept', [Uint8Array.from([1])])).rejects.toThrow(
-    /BIOMETRIC_BATCH_REFUSED/,
-  );
-
   const message = Uint8Array.from([4, 5, 6]);
-  const first = await signWithTemporaryKey(store, message);
-  const second = await signWithTemporaryKey(store, message, {
-    algorithm: 'ES384',
+  await expect(
+    new TemporaryKeyPool(store).sign('missing', message),
+  ).rejects.toThrow(/POOL_KEY_NOT_FOUND/);
+  expect(await store.listKeys()).toEqual([]);
+  expect(store.biometricPromptCount()).toBe(0);
+
+  for (const algorithm of ['ES256', 'ES384'] as const) {
+    const pool = new TemporaryKeyPool(store, { scope: algorithm, algorithm });
+    const before = store.biometricPromptCount();
+    const [created] = await pool.create(1);
+    expect(store.biometricPromptCount()).toBe(before);
+    expect(created.algorithm).toBe(algorithm);
+    expect(created.publicRaw.length).toBe(algorithm === 'ES384' ? 96 : 64);
+    expect(created.published).toBe(false);
+    expect((await pool.list()).map(key => key.alias)).toEqual([created.alias]);
+
+    await expect(pool.sign(created.alias, message)).rejects.toThrow(
+      /POOL_KEY_NOT_PUBLISHED/,
+    );
+    expect(store.biometricPromptCount()).toBe(before);
+    expect(await store.getKey(created.alias)).not.toBeNull();
+
+    const published: string[] = [];
+    const listed = await publishPoolKeys(pool, {
+      async publish(keys) {
+        expect(keys).toEqual([
+          {
+            alias: created.alias,
+            algorithm,
+            publicRaw: created.publicRaw,
+          },
+        ]);
+        published.push(...keys.map(key => key.alias));
+      },
+    });
+    expect(published).toEqual([created.alias]);
+    expect(listed.find(key => key.alias === created.alias)?.published).toBe(
+      true,
+    );
+
+    const signed = await pool.sign(created.alias, message);
+    expect(store.biometricPromptCount()).toBe(before + 1);
+    expect(signed.algorithm).toBe(algorithm);
+    expect(signed.signature.length).toBe(algorithm === 'ES384' ? 96 : 64);
+    expect(signed.publicRaw).toEqual(created.publicRaw);
+    expect(await store.getKey(created.alias)).toBeNull();
+    await expect(pool.sign(created.alias, message)).rejects.toThrow(
+      /POOL_KEY_NOT_FOUND/,
+    );
+    expect(store.biometricPromptCount()).toBe(before + 1);
+
+    const remaining = await pool.list();
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0].alias).not.toBe(created.alias);
+    expect(remaining[0].algorithm).toBe(algorithm);
+    expect(remaining[0].published).toBe(false);
+    expect(remaining[0].publicRaw.length).toBe(created.publicRaw.length);
+  }
+});
+
+test('deleting a pool key does not prompt and the key cannot be used', async () => {
+  const store = new SoftwareKeystore();
+  const pool = new TemporaryKeyPool(store, {
+    scope: 'discard',
+    algorithm: 'ES256',
   });
-  expect(store.biometricPromptCount()).toBe(before + 4);
-  expect(first.algorithm).toBe('ES256');
-  expect(first.signature.length).toBe(64);
-  expect(first.publicRaw.length).toBe(64);
-  expect(second.algorithm).toBe('ES384');
-  expect(second.signature.length).toBe(96);
-  expect(second.publicRaw.length).toBe(96);
-  expect(first.publicRaw).not.toEqual(second.publicRaw);
-  expect((await store.listKeys()).map(key => key.alias)).toEqual(['kept']);
+  const [created] = await pool.create(1);
+  await pool.markPublished([created.alias]);
+  const before = store.biometricPromptCount();
+  await pool.delete(created.alias);
+  expect(store.biometricPromptCount()).toBe(before);
+  expect(await store.getKey(created.alias)).toBeNull();
+  expect(await pool.list()).toEqual([]);
+  await expect(pool.sign(created.alias, Uint8Array.from([1]))).rejects.toThrow(
+    /POOL_KEY_NOT_FOUND/,
+  );
+  expect(store.biometricPromptCount()).toBe(before);
+});
+
+test('a publisher failure leaves the pool key unpublished', async () => {
+  const store = new SoftwareKeystore();
+  const pool = new TemporaryKeyPool(store, { algorithm: 'ES384' });
+  const [created] = await pool.create(1);
+  await expect(
+    publishPoolKeys(pool, {
+      async publish() {
+        throw new Error('dns unavailable');
+      },
+    }),
+  ).rejects.toThrow(/dns unavailable/);
+  expect((await pool.list())[0].published).toBe(false);
+  await expect(pool.sign(created.alias, Uint8Array.from([1]))).rejects.toThrow(
+    /POOL_KEY_NOT_PUBLISHED/,
+  );
+  expect(store.biometricPromptCount()).toBe(0);
 });
 
 test('an unknown algorithm is rejected', async () => {

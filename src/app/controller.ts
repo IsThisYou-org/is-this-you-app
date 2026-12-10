@@ -12,9 +12,11 @@ import {
   type ZoneDocument,
 } from '@isthisyou/dnssec-zone';
 import {
+  TemporaryKeyPool,
   publicRaw,
   type KeyRecord,
   type Keystore,
+  type PoolKey,
   type SignatureAlgorithm,
 } from '@isthisyou/keystore';
 
@@ -46,6 +48,8 @@ export interface DomainState {
   wallets: WalletDraft[];
   registrarDsPublished: boolean;
   registrarNsPublished: boolean;
+  /** Temporary pool keys whose public keys have been published. */
+  publishedTemporaryKeys: string[];
   killSwitch: 'inactive' | 'pending' | 'user_confirmed';
   lastZone: ZoneDocument | null;
   lastUpload: { serial: number; at: number } | null;
@@ -119,6 +123,11 @@ export class AppController {
         };
         domain.ksk = normaliseKey(domain.ksk);
         domain.zsk = normaliseKey(domain.zsk);
+        domain.publishedTemporaryKeys = Array.isArray(
+          domain.publishedTemporaryKeys,
+        )
+          ? domain.publishedTemporaryKeys
+          : [];
       }
     }
   }
@@ -162,6 +171,7 @@ export class AppController {
       wallets: [],
       registrarDsPublished: false,
       registrarNsPublished: false,
+      publishedTemporaryKeys: [],
       killSwitch: 'inactive',
       lastZone: null,
       lastUpload: null,
@@ -182,6 +192,9 @@ export class AppController {
     }
     if (domain.zsk) {
       await this.keystore.deleteKey(domain.zsk.alias);
+    }
+    for (const key of await this.poolFor(domain.apex).list()) {
+      await this.keystore.deleteKey(key.alias);
     }
     this.state.domains = this.state.domains.filter(
       item => item.apex !== domain.apex,
@@ -209,6 +222,50 @@ export class AppController {
       requireBiometric: false,
       preferStrongBox: true,
     });
+    await this.save();
+  }
+
+  /** Create pool keys for this domain. No biometric prompt. */
+  async createTemporaryKeys(apex: string, count = 1): Promise<PoolKey[]> {
+    const created = await this.poolFor(apex).create(count);
+    await this.save();
+    return created;
+  }
+
+  async listTemporaryKeys(apex: string): Promise<PoolKey[]> {
+    return this.poolFor(apex).list();
+  }
+
+  /**
+   * Remember that these pool-key public keys are published.
+   * This does not publish DNS.
+   */
+  async markTemporaryKeysPublished(
+    apex: string,
+    aliases: string[],
+  ): Promise<void> {
+    await this.poolFor(apex).markPublished(aliases);
+    await this.save();
+  }
+
+  /** Sign with one published pool key. Prompts, then deletes that key and tops up the pool. */
+  async signTemporaryKey(
+    apex: string,
+    alias: string,
+    message: Uint8Array,
+  ): Promise<{
+    signature: Uint8Array;
+    publicRaw: Uint8Array;
+    algorithm: SignatureAlgorithm;
+  }> {
+    const signed = await this.poolFor(apex).sign(alias, message);
+    await this.save();
+    return signed;
+  }
+
+  /** Delete one pool key. No biometric prompt. */
+  async deleteTemporaryKey(apex: string, alias: string): Promise<void> {
+    await this.poolFor(apex).delete(alias);
     await this.save();
   }
 
@@ -491,6 +548,21 @@ export class AppController {
     );
     const ds = dsFromDnskey(apex, rdata, 2);
     return `${apex}. IN DS ${ds.keyTag} ${ds.algorithm} 2 ${toHex(ds.digest)}`;
+  }
+
+  private poolFor(apex: string): TemporaryKeyPool {
+    const domain = this.require(apex);
+    if (!Array.isArray(domain.publishedTemporaryKeys)) {
+      domain.publishedTemporaryKeys = [];
+    }
+    return new TemporaryKeyPool(this.keystore, {
+      scope: domain.apex,
+      algorithm: zoneAlgorithm(domain.settings.keyAlgorithm),
+      published: domain.publishedTemporaryKeys,
+      onPublishedChange: aliases => {
+        domain.publishedTemporaryKeys = aliases;
+      },
+    });
   }
 
   private async sign(
