@@ -1,9 +1,4 @@
-import {
-  compareBytes,
-  concatBytes,
-  decodeBase64,
-  encodeBase64,
-} from './bytes';
+import { compareBytes, concatBytes, decodeBase64, encodeBase64 } from './bytes';
 import { encodeName, labelCount, presentName } from './name';
 import { CODE_TYPE, typeCode } from './types';
 import { Writer } from './writer';
@@ -19,14 +14,19 @@ export function keyTag(rdata: Uint8Array): number {
   return ac & 0xffff;
 }
 
-export function dnskeyRdata(flags: number, publicRaw: Uint8Array): Uint8Array {
-  if (publicRaw.length !== 64) {
-    throw new Error('DNSKEY public key must be 64 bytes');
+export function dnskeyRdata(
+  flags: number,
+  publicRaw: Uint8Array,
+  algorithm = 13,
+): Uint8Array {
+  const expected = algorithm === 13 ? 64 : algorithm === 14 ? 96 : 0;
+  if (publicRaw.length !== expected) {
+    throw new Error('DNSKEY public key length does not match the algorithm');
   }
   const w = new Writer();
   w.u16(flags);
   w.u8(3);
-  w.u8(13);
+  w.u8(algorithm);
   w.bytes(publicRaw);
   return w.concat();
 }
@@ -87,7 +87,10 @@ export function rrsigPreimage(
   return concatBytes(...parts);
 }
 
-export function presentRrsig(fields: RrsigFields, signature: Uint8Array): string {
+export function presentRrsig(
+  fields: RrsigFields,
+  signature: Uint8Array,
+): string {
   const typeName = CODE_TYPE[fields.typeCovered];
   if (!typeName) {
     throw new Error(`No mnemonic for type ${fields.typeCovered}`);
@@ -125,8 +128,12 @@ export function parseRrsig(presentation: string): RrsigFields & {
   };
 }
 
-export function presentDnskey(flags: number, publicRaw: Uint8Array): string {
-  return `${flags} 3 13 ${encodeBase64(publicRaw)}`;
+export function presentDnskey(
+  flags: number,
+  publicRaw: Uint8Array,
+  algorithm = 13,
+): string {
+  return `${flags} 3 ${algorithm} ${encodeBase64(publicRaw)}`;
 }
 
 export function ownerLabelsOk(owner: string, labels: number): boolean {

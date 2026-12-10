@@ -1,5 +1,6 @@
 import { sha256 } from '@noble/hashes/sha2';
 import {
+  dnssecAlgorithm,
   dsFromDnskey,
   nextSoaSerial,
   paypalIdentifierError,
@@ -10,7 +11,14 @@ import {
   type WalletFields,
   type ZoneDocument,
 } from '@isthisyou/dnssec-zone';
-import { publicRaw, type KeyRecord, type Keystore } from '@isthisyou/keystore';
+import {
+  TemporaryKeyPool,
+  publicRaw,
+  type KeyRecord,
+  type Keystore,
+  type PoolKey,
+  type SignatureAlgorithm,
+} from '@isthisyou/keystore';
 
 import { cloneSettings, defaultSettings, type DomainSettings } from '../config';
 import { HostError, uploadZone } from '../host/client';
@@ -40,6 +48,8 @@ export interface DomainState {
   wallets: WalletDraft[];
   registrarDsPublished: boolean;
   registrarNsPublished: boolean;
+  /** Temporary pool keys whose public keys have been published. */
+  publishedTemporaryKeys: string[];
   killSwitch: 'inactive' | 'pending' | 'user_confirmed';
   lastZone: ZoneDocument | null;
   lastUpload: { serial: number; at: number } | null;
@@ -71,7 +81,11 @@ export interface Warning {
 const STATE_KEY = 'isthisyou.state.v1';
 
 export class AppController {
-  private state: Persisted = { version: 1, defaults: defaultSettings(), domains: [] };
+  private state: Persisted = {
+    version: 1,
+    defaults: defaultSettings(),
+    domains: [],
+  };
   private clock: () => number;
 
   constructor(
@@ -91,6 +105,30 @@ export class AppController {
     const parsed = JSON.parse(raw) as Persisted;
     if (parsed?.version === 1 && Array.isArray(parsed.domains)) {
       this.state = parsed;
+      const base = defaultSettings();
+      this.state.defaults = {
+        ...base,
+        ...parsed.defaults,
+        serviceNs: parsed.defaults?.serviceNs ?? base.serviceNs,
+        keyAlgorithm:
+          parsed.defaults?.keyAlgorithm === 'ES384' ? 'ES384' : 'ES256',
+      };
+      for (const domain of this.state.domains) {
+        domain.settings = {
+          ...base,
+          ...domain.settings,
+          serviceNs: domain.settings?.serviceNs ?? base.serviceNs,
+          keyAlgorithm:
+            domain.settings?.keyAlgorithm === 'ES384' ? 'ES384' : 'ES256',
+        };
+        domain.ksk = normaliseKey(domain.ksk);
+        domain.zsk = normaliseKey(domain.zsk);
+        domain.publishedTemporaryKeys = Array.isArray(
+          domain.publishedTemporaryKeys,
+        )
+          ? domain.publishedTemporaryKeys
+          : [];
+      }
     }
   }
 
@@ -110,7 +148,10 @@ export class AppController {
     return cloneDomain(this.require(apex));
   }
 
-  async addDomain(apexInput: string, settings?: Partial<DomainSettings>): Promise<void> {
+  async addDomain(
+    apexInput: string,
+    settings?: Partial<DomainSettings>,
+  ): Promise<void> {
     const apex = normaliseApex(apexInput);
     if (this.state.domains.some(domain => domain.apex === apex)) {
       throw new Error(`${apex} is already on this phone`);
@@ -118,7 +159,11 @@ export class AppController {
     const domain: DomainState = {
       apex,
       createdAt: this.clock(),
-      settings: { ...cloneSettings(this.state.defaults), ...settings, serviceNs: settings?.serviceNs ?? [...this.state.defaults.serviceNs] },
+      settings: {
+        ...cloneSettings(this.state.defaults),
+        ...settings,
+        serviceNs: settings?.serviceNs ?? [...this.state.defaults.serviceNs],
+      },
       keyGeneration: 1,
       ksk: null,
       zsk: null,
@@ -126,6 +171,7 @@ export class AppController {
       wallets: [],
       registrarDsPublished: false,
       registrarNsPublished: false,
+      publishedTemporaryKeys: [],
       killSwitch: 'inactive',
       lastZone: null,
       lastUpload: null,
@@ -147,7 +193,12 @@ export class AppController {
     if (domain.zsk) {
       await this.keystore.deleteKey(domain.zsk.alias);
     }
-    this.state.domains = this.state.domains.filter(item => item.apex !== domain.apex);
+    for (const key of await this.poolFor(domain.apex).list()) {
+      await this.keystore.deleteKey(key.alias);
+    }
+    this.state.domains = this.state.domains.filter(
+      item => item.apex !== domain.apex,
+    );
     await this.save();
   }
 
@@ -156,18 +207,65 @@ export class AppController {
     if (domain.ksk || domain.zsk) {
       throw new Error('Keys already exist. Roll them if you need a new DS.');
     }
+    const algorithm = zoneAlgorithm(domain.settings.keyAlgorithm);
     domain.ksk = await this.keystore.generateKey({
       alias: aliasFor(apex, 'ksk', domain.keyGeneration),
       purpose: 'ksk',
-      requireBiometric: true,
+      algorithm,
+      requireBiometric: false,
       preferStrongBox: true,
     });
     domain.zsk = await this.keystore.generateKey({
       alias: aliasFor(apex, 'zsk', domain.keyGeneration),
       purpose: 'zsk',
+      algorithm,
       requireBiometric: false,
       preferStrongBox: true,
     });
+    await this.save();
+  }
+
+  /** Create pool keys for this domain. No biometric prompt. */
+  async createTemporaryKeys(apex: string, count = 1): Promise<PoolKey[]> {
+    const created = await this.poolFor(apex).create(count);
+    await this.save();
+    return created;
+  }
+
+  async listTemporaryKeys(apex: string): Promise<PoolKey[]> {
+    return this.poolFor(apex).list();
+  }
+
+  /**
+   * Remember that these pool-key public keys are published.
+   * This does not publish DNS.
+   */
+  async markTemporaryKeysPublished(
+    apex: string,
+    aliases: string[],
+  ): Promise<void> {
+    await this.poolFor(apex).markPublished(aliases);
+    await this.save();
+  }
+
+  /** Sign with one published pool key. Prompts, then deletes that key and tops up the pool. */
+  async signTemporaryKey(
+    apex: string,
+    alias: string,
+    message: Uint8Array,
+  ): Promise<{
+    signature: Uint8Array;
+    publicRaw: Uint8Array;
+    algorithm: SignatureAlgorithm;
+  }> {
+    const signed = await this.poolFor(apex).sign(alias, message);
+    await this.save();
+    return signed;
+  }
+
+  /** Delete one pool key. No biometric prompt. */
+  async deleteTemporaryKey(apex: string, alias: string): Promise<void> {
+    await this.poolFor(apex).delete(alias);
     await this.save();
   }
 
@@ -188,7 +286,11 @@ export class AppController {
     await this.generateKeys(apex);
   }
 
-  updateRecords(apex: string, uris: EditableUri[], wallets: WalletDraft[]): void {
+  updateRecords(
+    apex: string,
+    uris: EditableUri[],
+    wallets: WalletDraft[],
+  ): void {
     const domain = this.require(apex);
     const defaults = uris.filter(uri => uri.isDefault);
     if (defaults.length > 1) {
@@ -206,7 +308,11 @@ export class AppController {
     domain.wallets = wallets;
   }
 
-  async saveRecords(apex: string, uris: EditableUri[], wallets: WalletDraft[]): Promise<void> {
+  async saveRecords(
+    apex: string,
+    uris: EditableUri[],
+    wallets: WalletDraft[],
+  ): Promise<void> {
     this.updateRecords(apex, uris, wallets);
     await this.save();
   }
@@ -222,7 +328,10 @@ export class AppController {
     void this.save();
   }
 
-  async setKillSwitch(apex: string, status: DomainState['killSwitch']): Promise<void> {
+  async setKillSwitch(
+    apex: string,
+    status: DomainState['killSwitch'],
+  ): Promise<void> {
     this.require(apex).killSwitch = status;
     await this.save();
   }
@@ -263,7 +372,10 @@ export class AppController {
         fetchImpl: this.fetchImpl as never,
         resign: async info => {
           const later = this.clock();
-          const floor = Math.max(domain.lastUpload?.serial ?? 0, info.storedSerial ?? 0);
+          const floor = Math.max(
+            domain.lastUpload?.serial ?? 0,
+            info.storedSerial ?? 0,
+          );
           serial = nextSoaSerial({
             now: later,
             lastAccepted: floor > 0 ? floor : null,
@@ -304,7 +416,12 @@ export class AppController {
 
   isResignDue(apex: string): boolean {
     const domain = this.require(apex);
-    if (!domain.ksk || !domain.zsk || !domain.dnskeySignatures || !domain.lastSignedAt) {
+    if (
+      !domain.ksk ||
+      !domain.zsk ||
+      !domain.dnskeySignatures ||
+      !domain.lastSignedAt
+    ) {
       return false;
     }
     const now = this.clock();
@@ -313,7 +430,8 @@ export class AppController {
     }
     if (
       domain.signatureTimes &&
-      domain.signatureTimes.earliestZskExpiry - now <= domain.settings.rrsigWarnSeconds
+      domain.signatureTimes.earliestZskExpiry - now <=
+        domain.settings.rrsigWarnSeconds
     ) {
       return true;
     }
@@ -325,37 +443,61 @@ export class AppController {
     const now = this.clock();
     const out: Warning[] = [];
     if (!domain.ksk || !domain.zsk) {
-      out.push({ level: 'info', message: 'Zone keys have not been generated yet.' });
+      out.push({
+        level: 'info',
+        message: 'Zone keys have not been generated yet.',
+      });
       return out;
     }
     const tier = domain.ksk.hardwareTier;
     out.push({
       level: tier === 'software' ? 'warn' : 'info',
-      message: `KSK is ${tier}${domain.ksk.requireBiometric ? ', biometric required' : ''}. ZSK is ${domain.zsk.hardwareTier}.`,
+      message: `KSK is ${tier}, ${keyAlgorithmLabel(domain.ksk)}${
+        domain.ksk.requireBiometric ? ', biometric required' : ''
+      }. ZSK is ${domain.zsk.hardwareTier}, ${keyAlgorithmLabel(domain.zsk)}.`,
     });
     if (!domain.lastUpload) {
-      out.push({ level: 'info', message: 'The hosting service has not accepted this zone yet.' });
+      out.push({
+        level: 'info',
+        message: 'The hosting service has not accepted this zone yet.',
+      });
     }
     if (domain.signatureTimes) {
       const left = domain.signatureTimes.earliestZskExpiry - now;
       if (left <= domain.settings.rrsigCriticalSeconds) {
-        out.push({ level: 'critical', message: 'Zone signatures expire very soon. Re-sign and upload.' });
+        out.push({
+          level: 'critical',
+          message: 'Zone signatures expire very soon. Re-sign and upload.',
+        });
       } else if (left <= domain.settings.rrsigWarnSeconds) {
-        out.push({ level: 'warn', message: 'Zone signatures are approaching expiry.' });
+        out.push({
+          level: 'warn',
+          message: 'Zone signatures are approaching expiry.',
+        });
       }
       const kskLeft = domain.signatureTimes.dnskeyExpiry - now;
       if (kskLeft <= domain.settings.rrsigWarnSeconds) {
         out.push({
-          level: kskLeft <= domain.settings.rrsigCriticalSeconds ? 'critical' : 'warn',
-          message: 'The DNSKEY signature needs the KSK again before it expires.',
+          level:
+            kskLeft <= domain.settings.rrsigCriticalSeconds
+              ? 'critical'
+              : 'warn',
+          message:
+            'The DNSKEY signature needs the KSK again before it expires.',
         });
       }
     }
-    if (domain.lastSignedAt && now - domain.lastSignedAt >= domain.settings.resignOverdueSeconds) {
+    if (
+      domain.lastSignedAt &&
+      now - domain.lastSignedAt >= domain.settings.resignOverdueSeconds
+    ) {
       out.push({ level: 'warn', message: 'The weekly re-sign is overdue.' });
     }
     if (domain.killSwitch === 'pending') {
-      out.push({ level: 'warn', message: 'DS withdrawal is marked pending. Publication is not instant.' });
+      out.push({
+        level: 'warn',
+        message: 'DS withdrawal is marked pending. Publication is not instant.',
+      });
     }
     return out;
   }
@@ -364,16 +506,27 @@ export class AppController {
     const domain = this.require(apex);
     const uploaded = Boolean(domain.lastUpload);
     return [
-      { id: 'keys', label: 'Generate a KSK and a ZSK on this phone', done: Boolean(domain.ksk && domain.zsk) },
-      { id: 'zone', label: 'Build a signed zone', done: Boolean(domain.lastSignedAt) },
+      {
+        id: 'keys',
+        label: 'Generate a KSK and a ZSK on this phone',
+        done: Boolean(domain.ksk && domain.zsk),
+      },
+      {
+        id: 'zone',
+        label: 'Build a signed zone',
+        done: Boolean(domain.lastSignedAt),
+      },
       {
         id: 'registrar',
-        label: 'At the registrar, publish the DS and set NS to every hosting nameserver',
+        label:
+          'At the registrar, publish the DS and set NS to every hosting nameserver',
         done: domain.registrarDsPublished && domain.registrarNsPublished,
       },
       {
         id: 'upload',
-        label: uploaded ? 'Hosting service accepted the zone' : 'Upload the signed zone',
+        label: uploaded
+          ? 'Hosting service accepted the zone'
+          : 'Upload the signed zone',
         done: uploaded,
         detail: uploaded
           ? 'The host accepted the zone. Resolvers may still SERVFAIL until secondaries finish AXFR.'
@@ -387,12 +540,37 @@ export class AppController {
     if (!domain.ksk) {
       return '';
     }
-    const rdata = dnskeyRdata(257, publicRaw(domain.ksk));
+    const algorithm = zoneAlgorithm(domain.ksk.algorithm);
+    const rdata = dnskeyRdata(
+      257,
+      publicRaw(domain.ksk),
+      dnssecAlgorithm(algorithm),
+    );
     const ds = dsFromDnskey(apex, rdata, 2);
-    return `${apex}. IN DS ${ds.keyTag} 13 2 ${toHex(ds.digest)}`;
+    return `${apex}. IN DS ${ds.keyTag} ${ds.algorithm} 2 ${toHex(ds.digest)}`;
   }
 
-  private async sign(domain: DomainState, serial: number, now: number, resignDnskey: boolean) {
+  private poolFor(apex: string): TemporaryKeyPool {
+    const domain = this.require(apex);
+    if (!Array.isArray(domain.publishedTemporaryKeys)) {
+      domain.publishedTemporaryKeys = [];
+    }
+    return new TemporaryKeyPool(this.keystore, {
+      scope: domain.apex,
+      algorithm: zoneAlgorithm(domain.settings.keyAlgorithm),
+      published: domain.publishedTemporaryKeys,
+      onPublishedChange: aliases => {
+        domain.publishedTemporaryKeys = aliases;
+      },
+    });
+  }
+
+  private async sign(
+    domain: DomainState,
+    serial: number,
+    now: number,
+    resignDnskey: boolean,
+  ) {
     const ksk = domain.ksk;
     const zsk = domain.zsk;
     if (!ksk || !zsk) {
@@ -400,7 +578,8 @@ export class AppController {
     }
     const toKey = (record: KeyRecord): SigningKey => ({
       publicRaw: publicRaw(record),
-      sign: message => this.keystore.sign(record.alias, message, 'Sign the DNSKEY set'),
+      algorithm: zoneAlgorithm(record.algorithm),
+      sign: message => this.keystore.sign(record.alias, message),
       signMany: messages => this.keystore.signMany(record.alias, messages),
     });
     return signZone({
@@ -423,7 +602,9 @@ export class AppController {
       ksk: toKey(ksk),
       zsk: toKey(zsk),
       resignDnskey,
-      existingDnskeySignatures: resignDnskey ? undefined : domain.dnskeySignatures ?? undefined,
+      existingDnskeySignatures: resignDnskey
+        ? undefined
+        : domain.dnskeySignatures ?? undefined,
       nsecMode: domain.settings.nsecMode,
       nsec3: {
         iterations: domain.settings.nsec3Iterations,
@@ -437,7 +618,9 @@ export class AppController {
   }
 
   private require(apex: string): DomainState {
-    const found = this.state.domains.find(domain => domain.apex === normaliseApex(apex));
+    const found = this.state.domains.find(
+      domain => domain.apex === normaliseApex(apex),
+    );
     if (!found) {
       throw new Error(`Unknown domain ${apex}`);
     }
@@ -459,7 +642,11 @@ function toWallet(draft: WalletDraft): WalletFields {
   };
 }
 
-function aliasFor(apex: string, purpose: 'ksk' | 'zsk', generation: number): string {
+function aliasFor(
+  apex: string,
+  purpose: 'ksk' | 'zsk',
+  generation: number,
+): string {
   const bytes = Uint8Array.from(apex, char => char.charCodeAt(0));
   const digest = sha256(bytes);
   let hex = '';
@@ -500,12 +687,31 @@ function toHex(data: Uint8Array): string {
   return out;
 }
 
-function dnskeyRdata(flags: number, raw: Uint8Array): Uint8Array {
+function zoneAlgorithm(value: string | undefined): SignatureAlgorithm {
+  return value === 'ES384' ? 'ES384' : 'ES256';
+}
+
+function keyAlgorithmLabel(record: KeyRecord): string {
+  return zoneAlgorithm(record.algorithm);
+}
+
+function normaliseKey(record: KeyRecord | null): KeyRecord | null {
+  if (!record) {
+    return null;
+  }
+  return { ...record, algorithm: zoneAlgorithm(record.algorithm) };
+}
+
+function dnskeyRdata(
+  flags: number,
+  raw: Uint8Array,
+  algorithm: 13 | 14,
+): Uint8Array {
   const out = new Uint8Array(4 + raw.length);
   out[0] = (flags >> 8) & 0xff;
   out[1] = flags & 0xff;
   out[2] = 3;
-  out[3] = 13;
+  out[3] = algorithm;
   out.set(raw, 4);
   return out;
 }

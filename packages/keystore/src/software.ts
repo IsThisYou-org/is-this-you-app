@@ -1,12 +1,15 @@
 import { p256 } from '@noble/curves/p256';
-import { sha256 } from '@noble/hashes/sha2';
+import { p384 } from '@noble/curves/p384';
+import { sha256, sha384 } from '@noble/hashes/sha2';
 
+import { assertKeyRequest } from './types';
 import type {
   Attestation,
   GenerateKeyRequest,
   HardwareInfo,
   KeyRecord,
   Keystore,
+  SignatureAlgorithm,
 } from './types';
 
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -25,24 +28,53 @@ function b64(data: Uint8Array): string {
   return out;
 }
 
-function rawFromPrivate(privateKey: Uint8Array): Uint8Array {
-  const point = p256.getPublicKey(privateKey, false);
+const SPKI_P256 = Uint8Array.from([
+  0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+  0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+  0x04,
+]);
+
+const SPKI_P384 = Uint8Array.from([
+  0x30, 0x76, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+  0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22, 0x03, 0x62, 0x00, 0x04,
+]);
+
+function rawFromPrivate(
+  privateKey: Uint8Array,
+  algorithm: SignatureAlgorithm,
+): Uint8Array {
+  const point =
+    algorithm === 'ES384'
+      ? p384.getPublicKey(privateKey, false)
+      : p256.getPublicKey(privateKey, false);
+  const expect = algorithm === 'ES384' ? 97 : 65;
+  if (point.length !== expect || point[0] !== 0x04) {
+    throw new Error(`Unexpected ${algorithm} public key`);
+  }
   return point.slice(1);
 }
 
-function spki(raw: Uint8Array): Uint8Array {
-  const prefix = Uint8Array.from([
-    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
-    0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
-  ]);
+function spki(raw: Uint8Array, algorithm: SignatureAlgorithm): Uint8Array {
+  const prefix = algorithm === 'ES384' ? SPKI_P384 : SPKI_P256;
   const out = new Uint8Array(prefix.length + raw.length);
   out.set(prefix, 0);
   out.set(raw, prefix.length);
   return out;
 }
 
-function signMessage(message: Uint8Array, privateKey: Uint8Array): Uint8Array {
-  return p256.sign(sha256(message), privateKey, { lowS: true }).toCompactRawBytes();
+function signMessage(
+  message: Uint8Array,
+  privateKey: Uint8Array,
+  algorithm: SignatureAlgorithm,
+): Uint8Array {
+  if (algorithm === 'ES384') {
+    return p384
+      .sign(sha384(message), privateKey, { lowS: true })
+      .toCompactRawBytes();
+  }
+  return p256
+    .sign(sha256(message), privateKey, { lowS: true })
+    .toCompactRawBytes();
 }
 
 interface Stored {
@@ -51,9 +83,9 @@ interface Stored {
 }
 
 /**
- * Exportable P-256 keys for tests and for machines with no Android Keystore.
- * A biometric-gated sign increments the prompt counter. The phone build does
- * not use this class for zone keys.
+ * Exportable P-256 and P-384 keys for tests and for machines with no Android Keystore.
+ * The default is P-256. A biometric-gated sign increments the prompt counter.
+ * The phone build does not use this class for zone keys.
  */
 export class SoftwareKeystore implements Keystore {
   readonly kind = 'software' as const;
@@ -79,17 +111,22 @@ export class SoftwareKeystore implements Keystore {
   }
 
   async generateKey(request: GenerateKeyRequest): Promise<KeyRecord> {
+    const algorithm = assertKeyRequest(request);
     if (this.keys.has(request.alias)) {
       throw new Error(`Key already exists: ${request.alias}`);
     }
-    const privateKey = p256.utils.randomPrivateKey();
-    const raw = rawFromPrivate(privateKey);
+    const privateKey =
+      algorithm === 'ES384'
+        ? p384.utils.randomPrivateKey()
+        : p256.utils.randomPrivateKey();
+    const raw = rawFromPrivate(privateKey, algorithm);
     const record: KeyRecord = {
       alias: request.alias,
       purpose: request.purpose,
+      algorithm,
       hardwareTier: 'software',
       requireBiometric: request.requireBiometric,
-      spkiDerBase64: b64(spki(raw)),
+      spkiDerBase64: b64(spki(raw, algorithm)),
       publicRawBase64: b64(raw),
       createdAt: Date.now(),
       simulator: true,
@@ -121,7 +158,7 @@ export class SoftwareKeystore implements Keystore {
         throw new Error('BIOMETRIC_FAILED');
       }
     }
-    return signMessage(message, key.privateKey);
+    return signMessage(message, key.privateKey, key.record.algorithm);
   }
 
   async signMany(alias: string, messages: Uint8Array[]): Promise<Uint8Array[]> {
@@ -129,7 +166,9 @@ export class SoftwareKeystore implements Keystore {
     if (key.record.requireBiometric) {
       throw new Error('BIOMETRIC_BATCH_REFUSED');
     }
-    return messages.map(message => signMessage(message, key.privateKey));
+    return messages.map(message =>
+      signMessage(message, key.privateKey, key.record.algorithm),
+    );
   }
 
   async attest(alias: string, challenge: Uint8Array): Promise<Attestation> {
@@ -178,7 +217,8 @@ export function publicRaw(record: KeyRecord): Uint8Array {
     }
   }
   const raw = Uint8Array.from(out);
-  if (raw.length !== 64) {
+  const expected = record.algorithm === 'ES384' ? 96 : 64;
+  if (raw.length !== expected) {
     throw new Error('bad public key');
   }
   return raw;

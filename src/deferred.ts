@@ -2,8 +2,11 @@
  * Authorisation is intentionally not part of this MVP. The pieces below stay
  * available so a later change can finish them without reshaping zones or keys.
  *
- * - Keystore purposes other than `ksk` and `zsk` are accepted (`site`, `agent`,
- *   `log`, `recovery`) and are not used by the screens.
+ * - Temporary keys are a pool. They are created and deleted with no biometric
+ *   prompt. Signing one published key prompts, deletes it, and tops the pool up.
+ *   `TemporaryKeyPublisher` is how their public keys would be published in DNS.
+ *   The screens do not call it. Other keystore purposes (`site`, `agent`, `log`,
+ *   `recovery`) are accepted and are not used by the screens.
  * - `attest()` is implemented on the keystore and is not called by zone publish.
  * - The signer takes ordinary TXT and URI records, so a later `_auth.<hash>` TXT
  *   can sit beside wallet TXT.
