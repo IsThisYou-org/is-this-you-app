@@ -6,7 +6,7 @@ iOS is not in this build.
 
 ## Packages
 
-- `packages/dnssec-zone` — zone builder, algorithm-13 signer, NSEC3, and the DNSSEC chain checker. No React Native.
+- `packages/dnssec-zone` — zone builder, DNSSEC signer (algorithms 13 and 14), NSEC3, and the DNSSEC chain checker. No React Native.
 - `packages/keystore` — `SoftwareKeystore` for tests, and the Kotlin Android Keystore module (`IsThisYouKeystore`) used by the app.
 
 The app imports those packages. It does not keep a second copy of the signer.
@@ -37,7 +37,11 @@ Category ids start at 1. Priority 0 and weight 0 together are the single default
 
 ## Keys
 
-KSK and ZSK are P-256 (DNSSEC algorithm 13). Each domain has its own pair. The KSK is created with user authentication required; signing the DNSKEY set shows `BiometricPrompt`. The ZSK is not gated per signature. The module asks for StrongBox and, if the device has none, generates the key in the TEE and records which one was used. Android 10 (API 29) is the minimum, for the Moto G8 Plus used in development. That phone has no StrongBox, so the TEE path is the one that must work.
+KSK and ZSK are hardware keys in the Android Keystore. The default is P-256 (ES256, DNSSEC algorithm 13). A domain can use P-384 (ES384, DNSSEC algorithm 14) by setting `keyAlgorithm` to `ES384` before the keys are generated. Both keys of a domain use that algorithm. Zone keys are not biometric. The module asks for StrongBox and, if the device has none, generates the key in the TEE and records which one was used. Android 10 (API 29) is the minimum, for the Moto G8 Plus used in development. That phone has no StrongBox, so the TEE path is the one that must work.
+
+Temporary keys are a pool of Android Keystore keys, separate from the KSK and ZSK. They are created ahead of use, with no biometric prompt, in the domain's `keyAlgorithm` (default ES256). Each one requires a biometric when it signs. Signing uses a key whose public key is already published, then deletes that key and creates a replacement that is not published yet. Creating and deleting keys does not involve the user. `TemporaryKeyPublisher` is the interface for putting those public keys in DNS; this app does not publish them. `signMany` refuses a biometric key. The screens do not run the pool.
+
+Verification of zones this app signs accepts DNSSEC algorithms 13 and 14 and rejects any other. The chain checker also verifies RSASHA256 (algorithm 8) because the bundled ICANN root trust anchors are algorithm 8.
 
 `attest` returns the Android Key Attestation certificate chain. Publishing a zone does not call it. There is no relying-party enrolment in this MVP, so the chain is not sent anywhere yet.
 

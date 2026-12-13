@@ -1,6 +1,7 @@
 import { NativeModules, Platform } from 'react-native';
 
 import { SoftwareKeystore } from './software';
+import { assertKeyRequest } from './types';
 import type { Attestation, HardwareInfo, KeyRecord, Keystore } from './types';
 
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -48,6 +49,7 @@ interface NativeModule {
   generateKey(
     alias: string,
     purpose: string,
+    algorithm: string,
     requireBiometric: boolean,
     attestationChallengeBase64: string | null,
     preferStrongBox: boolean,
@@ -55,13 +57,17 @@ interface NativeModule {
   getKey(alias: string): Promise<KeyRecord | null>;
   listKeys(): Promise<KeyRecord[]>;
   deleteKey(alias: string): Promise<void>;
-  sign(alias: string, messageBase64: string, promptTitle: string): Promise<NativeSign>;
+  sign(
+    alias: string,
+    messageBase64: string,
+    promptTitle: string,
+  ): Promise<NativeSign>;
   signMany(alias: string, messagesBase64: string[]): Promise<string[]>;
   attest(alias: string, challengeBase64: string): Promise<Attestation>;
   hardwareInfo(): Promise<HardwareInfo>;
 }
 
-/** Bridge to the Kotlin module. BiometricPrompt runs inside sign() for the KSK. */
+/** Bridge to the Kotlin module. BiometricPrompt runs inside sign() when the key requires it. */
 export class NativeKeystore implements Keystore {
   readonly kind = 'android' as const;
   private prompts = 0;
@@ -79,18 +85,24 @@ export class NativeKeystore implements Keystore {
   async generateKey(request: {
     alias: string;
     purpose: KeyRecord['purpose'];
+    algorithm?: KeyRecord['algorithm'];
     requireBiometric: boolean;
     attestationChallenge?: Uint8Array;
     preferStrongBox?: boolean;
   }): Promise<KeyRecord> {
+    const algorithm = assertKeyRequest(request);
     const record = await this.native.generateKey(
       request.alias,
       request.purpose,
+      algorithm,
       request.requireBiometric,
-      request.attestationChallenge ? encode(request.attestationChallenge) : null,
+      request.attestationChallenge
+        ? encode(request.attestationChallenge)
+        : null,
       request.preferStrongBox !== false,
     );
-    return { ...record, simulator: false };
+    const reported = record.algorithm === 'ES384' ? 'ES384' : 'ES256';
+    return { ...record, algorithm: reported, simulator: false };
   }
 
   getKey(alias: string): Promise<KeyRecord | null> {
@@ -105,8 +117,16 @@ export class NativeKeystore implements Keystore {
     return this.native.deleteKey(alias);
   }
 
-  async sign(alias: string, message: Uint8Array, promptTitle?: string): Promise<Uint8Array> {
-    const result = await this.native.sign(alias, encode(message), promptTitle ?? 'Approve key use');
+  async sign(
+    alias: string,
+    message: Uint8Array,
+    promptTitle?: string,
+  ): Promise<Uint8Array> {
+    const result = await this.native.sign(
+      alias,
+      encode(message),
+      promptTitle ?? 'Approve key use',
+    );
     if (result.prompted) {
       this.prompts += 1;
     }

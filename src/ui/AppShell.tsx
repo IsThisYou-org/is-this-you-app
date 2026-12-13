@@ -98,7 +98,7 @@ function DomainList(props: {
         <Pressable key={domain.apex} style={styles.card} onPress={() => props.onOpen(domain.apex)}>
           <Text style={styles.cardTitle}>{domain.apex}</Text>
           <Text style={styles.muted}>
-            {domain.ksk ? `KSK ${domain.ksk.hardwareTier}` : 'No keys'} ·{' '}
+            {domain.ksk ? `KSK ${domain.ksk.hardwareTier} ${domain.ksk.algorithm}` : 'No keys'} ·{' '}
             {domain.lastUpload ? `serial ${domain.lastUpload.serial}` : 'not uploaded'}
             {domain.killSwitch !== 'inactive' ? ` · kill switch ${domain.killSwitch}` : ''}
           </Text>

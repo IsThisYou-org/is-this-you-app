@@ -2,7 +2,7 @@
   "name": "@isthisyou/keystore",
   "version": "0.1.0",
   "private": true,
-  "description": "P-256 keys for Is this you? Android Keystore behind a small TypeScript interface.",
+  "description": "P-256 and P-384 keys for Is this you? Android Keystore behind a small TypeScript interface. Generation defaults to P-256.",
   "main": "src/index.ts",
   "types": "src/index.ts",
   "exports": {

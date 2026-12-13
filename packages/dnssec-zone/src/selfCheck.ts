@@ -1,10 +1,9 @@
 import { parseRrsig, rrsigPreimage } from './rrsig';
-import { dnskeyRdata } from './rrsig';
 import { TYPE_CODE, type ZoneDocument, typeCode } from './types';
 import { presentationToRdata, verifySignature } from './wire';
 import { parseNsec3Param } from './nsec';
 
-/** Check a zone this package signed: every RRset has a valid algorithm-13 RRSIG. */
+/** Check a zone this package signed: every RRset has a valid algorithm 13 or 14 RRSIG. */
 export function verifySignedZone(doc: ZoneDocument, now: number): void {
   if (doc.kind !== 'dnsauth#signedZone') {
     throw new Error('zone kind');
@@ -15,11 +14,19 @@ export function verifySignedZone(doc: ZoneDocument, now: number): void {
   if (!dnskeys) {
     throw new Error('missing DNSKEY');
   }
-  const keyRdatas = dnskeys.rrdatas.map(text => presentationToRdata(TYPE_CODE.DNSKEY, text));
-  const sep = keyRdatas.filter(rdata => (rdata[0] & 0x01) === 0x01 || rdata[1] === 0x01);
+  const keyRdatas = dnskeys.rrdatas.map(text =>
+    presentationToRdata(TYPE_CODE.DNSKEY, text),
+  );
+  const sep = keyRdatas.filter(
+    rdata => (rdata[0] & 0x01) === 0x01 || rdata[1] === 0x01,
+  );
   // Flags are a uint16. SEP is the low bit of the flags field: 257 = 0x0101.
-  const sepKeys = keyRdatas.filter(rdata => ((rdata[0] << 8) | rdata[1]) === 257);
-  const zskKeys = keyRdatas.filter(rdata => ((rdata[0] << 8) | rdata[1]) === 256);
+  const sepKeys = keyRdatas.filter(
+    rdata => ((rdata[0] << 8) | rdata[1]) === 257,
+  );
+  const zskKeys = keyRdatas.filter(
+    rdata => ((rdata[0] << 8) | rdata[1]) === 256,
+  );
   if (sepKeys.length !== 1 || zskKeys.length !== 1) {
     throw new Error('expected one KSK and one ZSK');
   }
@@ -41,11 +48,13 @@ export function verifySignedZone(doc: ZoneDocument, now: number): void {
     if (covering.length === 0) {
       throw new Error(`no RRSIG covers ${rr.type} at ${rr.name}`);
     }
-    const rdatas = rr.rrdatas.map(text => presentationToRdata(typeCode(rr.type), text));
+    const rdatas = rr.rrdatas.map(text =>
+      presentationToRdata(typeCode(rr.type), text),
+    );
     let ok = false;
     for (const item of covering) {
-      if (item.parsed.algorithm !== 13) {
-        throw new Error('RRSIG algorithm is not 13');
+      if (item.parsed.algorithm !== 13 && item.parsed.algorithm !== 14) {
+        throw new Error('RRSIG algorithm is not 13 or 14');
       }
       if (item.parsed.expiration - item.parsed.inception > 30 * 24 * 60 * 60) {
         throw new Error('RRSIG lifetime exceeds 30 days');
@@ -69,7 +78,12 @@ export function verifySignedZone(doc: ZoneDocument, now: number): void {
       if (rr.type !== 'DNSKEY' && item.parsed.keyTag === keyTagOf(sepKeys[0])) {
         throw new Error('ZSK RRset was signed by the KSK');
       }
-      ok = verifySignature(message, item.parsed.signature, 13, key);
+      ok = verifySignature(
+        message,
+        item.parsed.signature,
+        item.parsed.algorithm,
+        key,
+      );
       if (ok) {
         break;
       }
@@ -82,7 +96,11 @@ export function verifySignedZone(doc: ZoneDocument, now: number): void {
   const param = doc.rrsets.find(rr => rr.type === 'NSEC3PARAM');
   if (param) {
     const parsed = parseNsec3Param(param.rrdatas[0]);
-    if (parsed.iterations !== 0 || parsed.salt.length !== 0 || parsed.flags !== 0) {
+    if (
+      parsed.iterations !== 0 ||
+      parsed.salt.length !== 0 ||
+      parsed.flags !== 0
+    ) {
       throw new Error('NSEC3PARAM is not the RFC 9276 default');
     }
   }
@@ -97,5 +115,3 @@ function keyTagOf(rdata: Uint8Array): number {
   ac = (ac + ((ac >>> 16) & 0xffff)) >>> 0;
   return ac & 0xffff;
 }
-
-void dnskeyRdata;

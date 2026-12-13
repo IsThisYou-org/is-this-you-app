@@ -1,3 +1,5 @@
+import type { SignatureAlgorithm } from '@isthisyou/keystore';
+
 /**
  * Settled defaults for questions the spec left open.
  * Each domain copies these at creation time and can change its own copy.
@@ -31,6 +33,8 @@ export interface DomainSettings {
   /** Empty string means empty salt. Otherwise even-length hex. */
   nsec3SaltHex: string;
   nsec3OptOut: boolean;
+  /** Zone key algorithm. ES256 is P-256 / DNSSEC 13. ES384 is P-384 / DNSSEC 14. */
+  keyAlgorithm: SignatureAlgorithm;
   /** DoH JSON resolver. Chain validation uses the rdata field, not the AD bit. */
   dohUrl: string;
   /** Used when the primary resolver rejects a name, notably the DNS root. */
@@ -63,6 +67,7 @@ export function defaultSettings(): DomainSettings {
     nsec3Iterations: 0,
     nsec3SaltHex: '',
     nsec3OptOut: false,
+    keyAlgorithm: 'ES256',
     dohUrl: 'https://api.web3dns.net/',
     dohFallbackUrl: 'https://dns.google/resolve',
     catalogUrl: 'https://isthisyou.org/categories.json',

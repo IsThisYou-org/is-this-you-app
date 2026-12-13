@@ -2,6 +2,8 @@
 
 Zone construction and DNSSEC for an "Is this you?" identity zone. The phone app depends on this package. It does not talk to Android.
 
+Signatures use DNSSEC algorithm 13 (ES256, P-256) or 14 (ES384, P-384). The default for a new zone is algorithm 13. Each signing key carries its own algorithm, so a P-256 key and a P-384 key can appear in the same zone. Verification accepts 13 and 14 and rejects any other algorithm on a zone this package signed. Chain validation also accepts algorithm 8, because the bundled ICANN root trust anchors are RSASHA256.
+
 ## Display names
 
 URI category names and known wallet types are display-only. They are not signed.

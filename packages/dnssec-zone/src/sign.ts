@@ -1,6 +1,17 @@
 import { compareBytes, decodeHex } from './bytes';
-import { sha256, utf8Encode } from './crypto';
-import { compareNames, encodeName, emptyNonTerminals, normalizeDnsName, presentName } from './name';
+import {
+  dnssecAlgorithm,
+  sha256,
+  utf8Encode,
+  type SignatureAlgorithm,
+} from './crypto';
+import {
+  compareNames,
+  encodeName,
+  emptyNonTerminals,
+  normalizeDnsName,
+  presentName,
+} from './name';
 import {
   nsec3Hash,
   nsec3Owner,
@@ -34,6 +45,8 @@ import { Writer } from './writer';
 
 export interface SigningKey {
   publicRaw: Uint8Array;
+  /** ES256 (DNSSEC 13) or ES384 (DNSSEC 14). */
+  algorithm: SignatureAlgorithm;
   sign(message: Uint8Array): Promise<Uint8Array>;
   signMany?(messages: Uint8Array[]): Promise<Uint8Array[]>;
 }
@@ -119,11 +132,7 @@ function soaWire(input: ZoneMaterial): Uint8Array {
   return w.concat();
 }
 
-function uriWire(
-  priority: number,
-  weight: number,
-  target: string,
-): Uint8Array {
+function uriWire(priority: number, weight: number, target: string): Uint8Array {
   const text = utf8Encode(target);
   const w = new Writer();
   w.u16(priority);
@@ -168,8 +177,12 @@ export async function signZone(input: ZoneMaterial): Promise<SignedZone> {
     compareBytes(encodeName(a), encodeName(b)),
   );
 
-  const kskRdata = dnskeyRdata(257, input.ksk.publicRaw);
-  const zskRdata = dnskeyRdata(256, input.zsk.publicRaw);
+  const kskAlgorithm = signingAlgorithm(input.ksk);
+  const zskAlgorithm = signingAlgorithm(input.zsk);
+  const kskDnssec = dnssecAlgorithm(kskAlgorithm);
+  const zskDnssec = dnssecAlgorithm(zskAlgorithm);
+  const kskRdata = dnskeyRdata(257, input.ksk.publicRaw, kskDnssec);
+  const zskRdata = dnskeyRdata(256, input.zsk.publicRaw, zskDnssec);
   const kskTag = keyTag(kskRdata);
   const zskTag = keyTag(zskRdata);
 
@@ -181,7 +194,11 @@ export async function signZone(input: ZoneMaterial): Promise<SignedZone> {
       ttl,
       rdatas: [soaWire(input)],
       presentations: [
-        `${presentName(input.mname)} ${presentName(input.rname)} ${input.serial} ${input.soa.refresh} ${input.soa.retry} ${input.soa.expire} ${input.soa.minimum}`,
+        `${presentName(input.mname)} ${presentName(input.rname)} ${
+          input.serial
+        } ${input.soa.refresh} ${input.soa.retry} ${input.soa.expire} ${
+          input.soa.minimum
+        }`,
       ],
       coveredTypes: [],
     }),
@@ -201,8 +218,8 @@ export async function signZone(input: ZoneMaterial): Promise<SignedZone> {
       ttl,
       rdatas: [kskRdata, zskRdata],
       presentations: [
-        presentDnskey(257, input.ksk.publicRaw),
-        presentDnskey(256, input.zsk.publicRaw),
+        presentDnskey(257, input.ksk.publicRaw, kskDnssec),
+        presentDnskey(256, input.zsk.publicRaw, zskDnssec),
       ],
       coveredTypes: [],
     }),
@@ -228,7 +245,11 @@ export async function signZone(input: ZoneMaterial): Promise<SignedZone> {
       typeCode: TYPE_CODE.URI,
       ttl,
       rdatas: [uriWire(uri.priority, uri.weight, uri.target)],
-      presentations: [`${uri.priority} ${uri.weight} "${uri.target.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`],
+      presentations: [
+        `${uri.priority} ${uri.weight} "${uri.target
+          .replace(/\\/g, '\\\\')
+          .replace(/"/g, '\\"')}"`,
+      ],
       coveredTypes: [],
     });
   }
@@ -346,7 +367,7 @@ export async function signZone(input: ZoneMaterial): Promise<SignedZone> {
     zskExpiries.push(times.expiration);
     const prefix = rrsigPrefix({
       typeCovered: rr.typeCode,
-      algorithm: 13,
+      algorithm: zskDnssec,
       labels: rr.owner.split('.').length,
       originalTtl: rr.ttl,
       expiration: times.expiration,
@@ -365,6 +386,9 @@ export async function signZone(input: ZoneMaterial): Promise<SignedZone> {
   if (zskSigs.length !== zskRrs.length) {
     throw new Error('ZSK signer returned the wrong number of signatures');
   }
+  for (const sig of zskSigs) {
+    assertSignature(sig, zskAlgorithm);
+  }
 
   let dnskeySigs: string[];
   let dnskeyExpiry: number;
@@ -372,7 +396,7 @@ export async function signZone(input: ZoneMaterial): Promise<SignedZone> {
     const times = signatureWindow(apex, 'DNSKEY', input);
     const prefix = rrsigPrefix({
       typeCovered: TYPE_CODE.DNSKEY,
-      algorithm: 13,
+      algorithm: kskDnssec,
       labels: apex.split('.').length,
       originalTtl: ttl,
       expiration: times.expiration,
@@ -383,11 +407,12 @@ export async function signZone(input: ZoneMaterial): Promise<SignedZone> {
     const signature = await input.ksk.sign(
       rrsigPreimage(apex, TYPE_CODE.DNSKEY, ttl, dnskey.rdatas, prefix),
     );
+    assertSignature(signature, kskAlgorithm);
     dnskeySigs = [
       presentRrsig(
         {
           typeCovered: TYPE_CODE.DNSKEY,
-          algorithm: 13,
+          algorithm: kskDnssec,
           labels: apex.split('.').length,
           originalTtl: ttl,
           expiration: times.expiration,
@@ -405,7 +430,9 @@ export async function signZone(input: ZoneMaterial): Promise<SignedZone> {
       throw new Error('KSK_REQUIRED');
     }
     dnskeySigs = existing;
-    dnskeyExpiry = Math.min(...existing.map(item => parseRrsig(item).expiration));
+    dnskeyExpiry = Math.min(
+      ...existing.map(item => parseRrsig(item).expiration),
+    );
   }
 
   const rrsets: ZoneDocument['rrsets'] = [];
@@ -419,7 +446,7 @@ export async function signZone(input: ZoneMaterial): Promise<SignedZone> {
             presentRrsig(
               {
                 typeCovered: rr.typeCode,
-                algorithm: 13,
+                algorithm: zskDnssec,
                 labels: rr.owner.split('.').length,
                 originalTtl: rr.ttl,
                 expiration: zskFields[zskRrs.indexOf(rr)].expiration,
@@ -463,6 +490,27 @@ export async function signZone(input: ZoneMaterial): Promise<SignedZone> {
   };
 }
 
+function signingAlgorithm(key: SigningKey): SignatureAlgorithm {
+  if (key.algorithm !== 'ES256' && key.algorithm !== 'ES384') {
+    throw new Error('Unsupported signature algorithm');
+  }
+  const expected = key.algorithm === 'ES384' ? 96 : 64;
+  if (key.publicRaw.length !== expected) {
+    throw new Error('Public key length does not match the signature algorithm');
+  }
+  return key.algorithm;
+}
+
+function assertSignature(
+  signature: Uint8Array,
+  algorithm: SignatureAlgorithm,
+): void {
+  const expected = algorithm === 'ES384' ? 96 : 64;
+  if (signature.length !== expected) {
+    throw new Error('Signature length does not match the algorithm');
+  }
+}
+
 function signatureWindow(
   owner: string,
   type: string,
@@ -493,7 +541,6 @@ function groupSameType(rrs: UnsignedRr[]): UnsignedRr[] {
   }
   return [...map.values()].map(sortRr);
 }
-
 
 export function saltFromHex(hex: string): Uint8Array {
   if (!hex) {

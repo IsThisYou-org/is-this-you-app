@@ -1,6 +1,5 @@
 import { bundledCatalog, parseCatalog, refreshCatalog } from '../src/catalog';
 import {
-  compareUris,
   compareWallets,
   encodeWalletRdata,
   isDefaultUri,

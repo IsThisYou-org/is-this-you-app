@@ -1,4 +1,11 @@
 export { SoftwareKeystore, publicRaw } from './software';
+export { TemporaryKeyPool, publishPoolKeys } from './temporary';
+export type {
+  PoolKey,
+  TemporaryKeyPoolOptions,
+  TemporaryKeyPublication,
+  TemporaryKeyPublisher,
+} from './temporary';
 export type {
   Attestation,
   GenerateKeyRequest,
@@ -7,4 +14,5 @@ export type {
   KeyPurpose,
   KeyRecord,
   Keystore,
+  SignatureAlgorithm,
 } from './types';
